@@ -19,6 +19,23 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
 
     // Callbacks
     var onVideoTrack: ((RTCVideoTrack) -> Void)?
+    var onRPCMessage: ((Data) -> Void)?
+
+    func videoDiagnostics() async -> String {
+        guard let pc = peerConnection else { return "No peer connection" }
+        let report = await pc.statistics()
+        guard let inbound = report.statistics.values.first(where: {
+            $0.type == "inbound-rtp" &&
+            (($0.values["kind"] as? String) == "video" || ($0.values["mediaType"] as? String) == "video")
+        }) else { return "Waiting for video RTP · track \(pc.receivers.contains { $0.track is RTCVideoTrack } ? "attached" : "missing")" }
+        let values = inbound.values
+        let bytes = (values["bytesReceived"] as? NSNumber)?.int64Value ?? 0
+        let frames = (values["framesDecoded"] as? NSNumber)?.intValue ?? 0
+        let packets = (values["packetsReceived"] as? NSNumber)?.intValue ?? 0
+        let codecID = values["codecId"] as? String ?? ""
+        let codec = report.statistics[codecID]?.values["mimeType"] as? String ?? "unknown codec"
+        return "\(codec) · \(bytes / 1024) KB · \(packets) packets · \(frames) decoded"
+    }
     var onDataChannelOpen: (() -> Void)?
     var onConnectionStateChange: ((RTCPeerConnectionState) -> Void)?
     var onLocalICECandidate: ((RTCIceCandidate) -> Void)?
@@ -106,7 +123,17 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
         // Add transceiver for receiving video
         let transceiverInit = RTCRtpTransceiverInit()
         transceiverInit.direction = .recvOnly
-        pc.addTransceiver(of: .video, init: transceiverInit)
+        guard let transceiver = pc.addTransceiver(of: .video, init: transceiverInit) else {
+            throw WebRTCError.noPeerConnection
+        }
+        // JetKVM supports H.264. Advertise only that codec so firmware cannot
+        // select a different format simply because it appears in our offer.
+        let codecs = factory.rtpReceiverCapabilities(forKind: kRTCMediaStreamTrackKindVideo).codecs
+        let h264 = codecs.filter { $0.name.caseInsensitiveCompare("H264") == .orderedSame }
+        guard !h264.isEmpty else {
+            throw WebRTCError.connectionFailed("H.264 decoding is unavailable")
+        }
+        try transceiver.setCodecPreferences(h264)
 
         let constraints = RTCMediaConstraints(
             mandatoryConstraints: [
@@ -130,6 +157,9 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
         let sdpType: RTCSdpType = type == "answer" ? .answer : .offer
         let description = RTCSessionDescription(type: sdpType, sdp: sdp)
         try await pc.setRemoteDescription(description)
+        for receiver in pc.receivers {
+            if let track = receiver.track as? RTCVideoTrack { onVideoTrack?(track) }
+        }
         logger.info("Set remote SDP answer")
     }
 
@@ -183,6 +213,25 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
 // MARK: - RTCPeerConnectionDelegate
 
 extension WebRTCClient: RTCPeerConnectionDelegate {
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection,
+                                   didStartReceivingOn transceiver: RTCRtpTransceiver) {
+        Task { @MainActor in
+            guard self.peerConnection === peerConnection,
+                  let track = transceiver.receiver.track as? RTCVideoTrack else { return }
+            onVideoTrack?(track)
+        }
+    }
+
+    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection,
+                                   didAdd rtpReceiver: RTCRtpReceiver,
+                                   streams: [RTCMediaStream]) {
+        Task { @MainActor in
+            guard self.peerConnection === peerConnection,
+                  let track = rtpReceiver.track as? RTCVideoTrack else { return }
+            onVideoTrack?(track)
+        }
+    }
+
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {
         Task { @MainActor in
             logger.info("Signaling state: \(String(describing: stateChanged))")
@@ -192,6 +241,7 @@ extension WebRTCClient: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
         Task { @MainActor in
             logger.info("Added stream: \(stream.streamId)")
+            guard self.peerConnection === peerConnection else { return }
             if let videoTrack = stream.videoTracks.first {
                 onVideoTrack?(videoTrack)
             }
@@ -247,6 +297,8 @@ extension WebRTCClient: RTCDataChannelDelegate {
     nonisolated func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
         Task { @MainActor in
             if dataChannel.label == "rpc", !buffer.isBinary {
+                guard dataChannel === rpcChannel else { return }
+                onRPCMessage?(buffer.data)
                 let text = String(data: buffer.data, encoding: .utf8) ?? ""
                 logger.debug("RPC received: \(text.prefix(200))")
             }
