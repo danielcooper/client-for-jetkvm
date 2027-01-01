@@ -10,6 +10,7 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
     private let logger = Logger(subsystem: "com.jetkvm.app", category: "WebRTC")
     private let factory: RTCPeerConnectionFactory
     private var peerConnection: RTCPeerConnection?
+    private var pendingICECandidates: [RTCIceCandidate] = []
 
     // Data channels
     private(set) var rpcChannel: RTCDataChannel?
@@ -22,6 +23,7 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
     var onDataChannelOpen: (() -> Void)?
     var onConnectionStateChange: ((RTCPeerConnectionState) -> Void)?
     var onLocalICECandidate: ((RTCIceCandidate) -> Void)?
+    var onSessionReplaced: (() -> Void)?
     var onLocalSDP: ((RTCSessionDescription) -> Void)?
 
     override init() {
@@ -42,10 +44,10 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
 
     // MARK: - Connection
 
-    func createPeerConnection() {
+    func createPeerConnection(iceServers: [RTCIceServer] = []) {
         let config = RTCConfiguration()
-        // No ICE servers needed for LAN-only connections
-        config.iceServers = []
+        config.iceServers = iceServers
+        pendingICECandidates.removeAll()
         config.sdpSemantics = .unifiedPlan
         config.continualGatheringPolicy = .gatherContinually
 
@@ -130,6 +132,9 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
         let sdpType: RTCSdpType = type == "answer" ? .answer : .offer
         let description = RTCSessionDescription(type: sdpType, sdp: sdp)
         try await pc.setRemoteDescription(description)
+        let pending = pendingICECandidates
+        pendingICECandidates.removeAll()
+        for candidate in pending { try await pc.add(candidate) }
         logger.info("Set remote SDP answer")
     }
 
@@ -137,7 +142,12 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
         guard let pc = peerConnection else {
             throw WebRTCError.noPeerConnection
         }
-        try await pc.add(candidate)
+        if pc.remoteDescription == nil {
+            guard pendingICECandidates.count < 256 else { throw WebRTCError.connectionFailed("Too many pending ICE candidates") }
+            pendingICECandidates.append(candidate)
+        } else {
+            try await pc.add(candidate)
+        }
     }
 
     /// Encode SDP for JetKVM signaling protocol: base64(JSON({type, sdp}))
@@ -177,6 +187,11 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
         hidUnreliableUnordered?.close()
         peerConnection?.close()
         peerConnection = nil
+        pendingICECandidates.removeAll()
+        rpcChannel = nil
+        hidChannel = nil
+        hidUnreliableOrdered = nil
+        hidUnreliableUnordered = nil
     }
 }
 
@@ -185,12 +200,14 @@ final class WebRTCClient: NSObject, @unchecked Sendable {
 extension WebRTCClient: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {
         Task { @MainActor in
+            guard self.peerConnection === peerConnection else { return }
             logger.info("Signaling state: \(String(describing: stateChanged))")
         }
     }
 
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
         Task { @MainActor in
+            guard self.peerConnection === peerConnection else { return }
             logger.info("Added stream: \(stream.streamId)")
             if let videoTrack = stream.videoTracks.first {
                 onVideoTrack?(videoTrack)
@@ -204,6 +221,7 @@ extension WebRTCClient: RTCPeerConnectionDelegate {
 
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
         Task { @MainActor in
+            guard self.peerConnection === peerConnection else { return }
             logger.info("ICE connection state: \(String(describing: newState))")
         }
     }
@@ -212,6 +230,7 @@ extension WebRTCClient: RTCPeerConnectionDelegate {
 
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
         Task { @MainActor in
+            guard self.peerConnection === peerConnection else { return }
             onLocalICECandidate?(candidate)
         }
     }
@@ -220,12 +239,14 @@ extension WebRTCClient: RTCPeerConnectionDelegate {
 
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
         Task { @MainActor in
+            guard self.peerConnection === peerConnection else { return }
             logger.info("Remote data channel opened: \(dataChannel.label)")
         }
     }
 
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCPeerConnectionState) {
         Task { @MainActor in
+            guard self.peerConnection === peerConnection else { return }
             logger.info("Peer connection state: \(String(describing: newState))")
             onConnectionStateChange?(newState)
         }
@@ -237,6 +258,7 @@ extension WebRTCClient: RTCPeerConnectionDelegate {
 extension WebRTCClient: RTCDataChannelDelegate {
     nonisolated func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
         Task { @MainActor in
+            guard self.peerConnection === peerConnection else { return }
             logger.info("Data channel '\(dataChannel.label)' state: \(String(describing: dataChannel.readyState))")
             if dataChannel.label == "rpc" && dataChannel.readyState == .open {
                 onDataChannelOpen?()
@@ -246,9 +268,13 @@ extension WebRTCClient: RTCDataChannelDelegate {
 
     nonisolated func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
         Task { @MainActor in
+            guard dataChannel === self.rpcChannel else { return }
             if dataChannel.label == "rpc", !buffer.isBinary {
-                let text = String(data: buffer.data, encoding: .utf8) ?? ""
-                logger.debug("RPC received: \(text.prefix(200))")
+                if let object = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any],
+                   object["method"] as? String == "otherSessionConnected" {
+                    onSessionReplaced?()
+                }
+                logger.debug("RPC message received (payload omitted)")
             }
         }
     }

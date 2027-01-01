@@ -27,6 +27,12 @@ final class MouseManager {
         self.hidService = hidService
     }
 
+    func detach() {
+        currentButtons = 0
+        hidService?.sendRelativeMouseReport(dx: 0, dy: 0, buttons: 0)
+        hidService = nil
+    }
+
     /// Called when RTCVideoView reports a new video frame size.
     func updateVideoSize(_ size: CGSize) {
         guard size.width > 0, size.height > 0 else { return }

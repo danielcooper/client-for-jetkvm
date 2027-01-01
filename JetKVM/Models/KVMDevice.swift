@@ -33,6 +33,8 @@ struct KVMDevice: Identifiable, Hashable, Codable {
     var name: String
     var host: String
     var port: Int
+    /// Nil for existing local devices; cloud devices are never sent to local HTTP APIs.
+    var cloudDeviceID: String? = nil
     var shortcuts: [KVMShortcut]
 
     var baseURL: URL {

@@ -122,11 +122,11 @@ struct KVMView: View {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
                 }
-                .disabled(!viewModel.state.isActive)
+                .disabled(viewModel.state == .disconnected)
             }
         }
         .onAppear {
-            viewModel.connect(to: device)
+            viewModel.connect(to: device, onSessionExpired: { appState.cloudAccount.invalidateSession() })
         }
         .onDisappear {
             viewModel.disconnect()
@@ -137,9 +137,11 @@ struct KVMView: View {
         #if os(macOS)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             viewModel.keyboardManager.isWindowFocused = true
+            viewModel.resumeInput()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             viewModel.keyboardManager.isWindowFocused = false
+            viewModel.suspendInput()
         }
         #endif
     }
@@ -152,7 +154,7 @@ struct KVMView: View {
                 .font(.system(size: 48))
                 .foregroundStyle(.secondary)
             Button("Connect") {
-                viewModel.connect(to: device)
+                viewModel.connect(to: device, onSessionExpired: { appState.cloudAccount.invalidateSession() })
             }
             .buttonStyle(.borderedProminent)
         }
@@ -195,7 +197,7 @@ struct KVMView: View {
                 .foregroundStyle(.primary)
                 .multilineTextAlignment(.center)
             Button("Retry") {
-                viewModel.connect(to: device)
+                viewModel.connect(to: device, onSessionExpired: { appState.cloudAccount.invalidateSession() })
             }
             .buttonStyle(.borderedProminent)
         }
@@ -230,6 +232,15 @@ final class KVMViewModel {
     private let authService = AuthService()
     private let signalingClient = SignalingClient()
     private let webrtcClient = WebRTCClient()
+    private var cloudICEServers: [RTCIceServer] = []
+    private var cloudSession: CloudSession?
+    private var connectionTask: Task<Void, Never>?
+    private var connectionGeneration = UUID()
+    private var retryPolicy = RetryPolicy()
+    private var retryTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var sessionExpired: (() -> Void)?
+    private var signalingStarted = false
     private var jsonRPC: JSONRPCClient?
     private var hidService: HIDService?
 
@@ -238,14 +249,41 @@ final class KVMViewModel {
 
     // MARK: - Connection Flow
 
-    func connect(to device: KVMDevice) {
+    func connect(to device: KVMDevice, onSessionExpired: (() -> Void)? = nil, recovery: Bool = false) {
+        let budget = retryPolicy
+        disconnect()
+        retryPolicy = recovery ? budget : RetryPolicy()
+        if let onSessionExpired { sessionExpired = onSessionExpired }
+        let teardown = connectionTask
         self.device = device
+        let generation = connectionGeneration
         state = .connecting
+        timeoutTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(35)) } catch { return }
+            guard let self, self.connectionGeneration == generation else { return }
+            self.connectionFailed("Connection timed out")
+        }
 
-        Task {
+        connectionTask = Task {
+            await teardown?.value
             do {
+                if let cloudID = device.cloudDeviceID {
+                    guard let session = try CloudSessionStore.load() else { throw CloudError.expiredSession }
+                    let ice = try await CloudAPI().iceConfiguration(session: session)
+                    try Task.checkCancellation()
+                    guard generation == connectionGeneration else { return }
+                    cloudSession = session
+                    cloudICEServers = ice.iceServers.map {
+                        RTCIceServer(urlStrings: $0.urls, username: $0.username ?? "", credential: $0.credential ?? "")
+                    }
+                    guard !cloudID.isEmpty else { throw CloudError.invalidDevice }
+                    await startSignaling(device: device)
+                    return
+                }
                 // Step 1: Check device status
                 let status = try await authService.checkDeviceStatus(device: device)
+                try Task.checkCancellation()
+                guard generation == connectionGeneration else { return }
                 if !status.isSetup {
                     state = .error("Device is not set up. Please configure it via the web interface first.")
                     return
@@ -254,29 +292,57 @@ final class KVMViewModel {
                 // Step 2: Try to get device info (may require auth)
                 do {
                     _ = try await authService.getDeviceInfo(device: device)
+                    try Task.checkCancellation()
+                    guard generation == connectionGeneration else { return }
                     // No auth required or already authenticated
                     await startSignaling(device: device)
                 } catch {
+                    guard !Task.isCancelled, generation == connectionGeneration else { return }
                     // Probably needs authentication
+                    timeoutTask?.cancel()
                     state = .authenticating
                 }
             } catch {
-                state = .error("Cannot reach device: \(error.localizedDescription)")
+                guard !Task.isCancelled, generation == connectionGeneration else { return }
+                if case CloudError.expiredSession = error {
+                    let callback = sessionExpired
+                    disconnect()
+                    state = .error(CloudError.expiredSession.localizedDescription)
+                    callback?()
+                } else {
+                    connectionFailed("Cannot connect: \(error.localizedDescription)")
+                }
             }
         }
     }
 
     func didAuthenticate() {
         guard let device else { return }
-        Task {
+        connectionTask = Task {
             await startSignaling(device: device)
         }
     }
 
     func disconnect() {
-        stopKeyboardCapture()
+        connectionGeneration = UUID()
+        retryTask?.cancel()
+        retryTask = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        signalingStarted = false
+        connectionTask?.cancel()
+        connectionTask = nil
+        if isPasting { hidService?.sendCancelKeyboardMacro() }
+        isPasting = false
+        keyboardManager.detach()
+        mouseManager.detach()
+        hidService = nil
+        jsonRPC = nil
+        cloudSession = nil
+        cloudICEServers = []
         webrtcClient.disconnect()
-        Task { await signalingClient.disconnect() }
+        let signaling = signalingClient
+        connectionTask = Task { await signaling.disconnect() }
         videoTrack = nil
         state = .disconnected
     }
@@ -343,8 +409,10 @@ final class KVMViewModel {
         // Auto-clear isPasting after a conservative timeout based on step count
         // The device should send back a KeyboardMacroState message, but as a fallback:
         let stepCount = steps.count
+        let generation = connectionGeneration
         Task {
             try? await Task.sleep(for: .milliseconds(Int(interKeyDelay) * stepCount + 500))
+            guard generation == connectionGeneration else { return }
             isPasting = false
         }
     }
@@ -358,6 +426,14 @@ final class KVMViewModel {
     // MARK: - Signaling
 
     private func startSignaling(device: KVMDevice) async {
+        let generation = connectionGeneration
+        guard !Task.isCancelled else { return }
+        timeoutTask?.cancel()
+        timeoutTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(35)) } catch { return }
+            guard self?.connectionGeneration == generation else { return }
+            self?.connectionFailed("Connection timed out")
+        }
         state = .signaling
 
         do {
@@ -366,67 +442,91 @@ final class KVMViewModel {
             await signalingClient.setCallbacks(
                 onDeviceMetadata: { [weak self] version in
                     Task { @MainActor in
+                        guard self?.connectionGeneration == generation else { return }
                         self?.logger.info("Connected to JetKVM v\(version)")
+                        guard self?.signalingStarted == false else { return }
+                        self?.signalingStarted = true
                         await self?.startWebRTC()
                     }
                 },
                 onAnswer: { [weak self] sdp, type in
                     Task { @MainActor in
+                        guard self?.connectionGeneration == generation else { return }
                         do {
                             try await self?.webrtcClient.setRemoteAnswer(sdp: sdp, type: type)
                         } catch {
-                            self?.state = .error("Failed to set remote SDP: \(error.localizedDescription)")
+                            guard self?.connectionGeneration == generation else { return }
+                            self?.connectionFailed("Failed to set remote SDP")
                         }
                     }
                 },
                 onICECandidate: { [weak self] candidate, sdpMid, sdpMLineIndex in
                     Task { @MainActor in
+                        guard self?.connectionGeneration == generation else { return }
                         let iceCandidate = RTCIceCandidate(sdp: candidate, sdpMLineIndex: sdpMLineIndex, sdpMid: sdpMid)
                         try? await self?.webrtcClient.addICECandidate(iceCandidate)
                     }
                 },
                 onDisconnect: { [weak self] in
                     Task { @MainActor in
-                        if self?.state.isActive == true {
-                            self?.state = .error("Signaling connection lost")
-                        }
+                        guard self?.connectionGeneration == generation else { return }
+                        self?.connectionFailed("Signaling connection lost")
                     }
                 }
             )
 
-            try await signalingClient.connect(to: device, cookieHeader: cookieHeader)
+            guard !Task.isCancelled, generation == connectionGeneration else { return }
+            if let cloudID = device.cloudDeviceID {
+                guard let session = cloudSession else { throw CloudError.expiredSession }
+                try await signalingClient.connectCloud(deviceID: cloudID, session: session)
+            } else {
+                try await signalingClient.connect(to: device, cookieHeader: cookieHeader)
+            }
         } catch {
-            state = .error("Signaling failed: \(error.localizedDescription)")
+            guard generation == connectionGeneration, !Task.isCancelled else { return }
+            connectionFailed("Signaling failed")
         }
     }
 
     private func startWebRTC() async {
+        let generation = connectionGeneration
         state = .connecting
 
         // Set up WebRTC callbacks
+        webrtcClient.onSessionReplaced = { [weak self] in
+            guard let self, self.connectionGeneration == generation else { return }
+            self.disconnect()
+            self.state = .error("Another remote session connected. Automatic reconnect is disabled; click Retry to take control again.")
+        }
         webrtcClient.onVideoTrack = { [weak self] track in
+            guard self?.connectionGeneration == generation else { return }
             self?.videoTrack = track
             self?.logger.info("Video track received")
         }
 
         webrtcClient.onConnectionStateChange = { [weak self] newState in
+            guard self?.connectionGeneration == generation else { return }
             switch newState {
             case .connected:
+                self?.timeoutTask?.cancel()
+                self?.retryPolicy.reset()
                 self?.state = .connected
                 self?.logger.info("WebRTC connected!")
             case .disconnected, .failed:
-                self?.state = .error("WebRTC connection lost")
+                self?.connectionFailed("WebRTC connection lost")
             default:
                 break
             }
         }
 
         webrtcClient.onDataChannelOpen = { [weak self] in
+            guard self?.connectionGeneration == generation else { return }
             self?.setupInputServices()
         }
 
         webrtcClient.onLocalICECandidate = { [weak self] candidate in
-            Task {
+            Task { @MainActor in
+                guard self?.connectionGeneration == generation else { return }
                 try? await self?.signalingClient.sendICECandidate([
                     "candidate": candidate.sdp,
                     "sdpMid": candidate.sdpMid ?? "",
@@ -436,14 +536,35 @@ final class KVMViewModel {
         }
 
         // Create peer connection and generate offer
-        webrtcClient.createPeerConnection()
+        webrtcClient.createPeerConnection(iceServers: cloudICEServers)
 
         do {
             let offer = try await webrtcClient.createOffer()
+            guard generation == connectionGeneration, !Task.isCancelled else { return }
             let encodedSDP = webrtcClient.encodeSDP(offer)
             try await signalingClient.sendOffer(encodedSDP: encodedSDP)
         } catch {
-            state = .error("WebRTC setup failed: \(error.localizedDescription)")
+            guard generation == connectionGeneration else { return }
+            connectionFailed("WebRTC setup failed")
+        }
+    }
+
+    private func connectionFailed(_ message: String) {
+        guard let device else { return }
+        let delay = retryPolicy.nextDelay()
+        let budget = retryPolicy
+        disconnect()
+        retryPolicy = budget
+        guard let delay else {
+            state = .error(message + ". Automatic recovery stopped; click Retry.")
+            return
+        }
+        state = .error(message + ". Retrying in \(delay)s (\(budget.attempts)/3)…")
+        let generation = connectionGeneration
+        retryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, self.connectionGeneration == generation else { return }
+            self.connect(to: device, recovery: true)
         }
     }
 
@@ -464,6 +585,17 @@ final class KVMViewModel {
     }
 
     // MARK: - Input Capture
+
+    func suspendInput() {
+        keyboardManager.stopCapturing()
+        mouseManager.detach()
+    }
+
+    func resumeInput() {
+        guard state.isActive, let hidService else { return }
+        mouseManager.attach(to: hidService)
+        keyboardManager.startCapturing()
+    }
 
     func startKeyboardCapture() {
         keyboardManager.startCapturing()

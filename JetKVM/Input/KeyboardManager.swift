@@ -50,6 +50,11 @@ final class KeyboardManager {
         self.hidService = hidService
     }
 
+    func detach() {
+        stopCapturing()
+        hidService = nil
+    }
+
     func startCapturing() {
         guard !isCapturing else { return }
 
@@ -237,6 +242,11 @@ final class KeyboardManager {
 
     func attach(to hidService: HIDService) {
         self.hidService = hidService
+    }
+
+    func detach() {
+        stopCapturing()
+        hidService = nil
     }
 
     func startCapturing() {

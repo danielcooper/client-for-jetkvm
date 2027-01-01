@@ -13,10 +13,10 @@ struct ContentView: View {
             if let device = appState.selectedDevice {
                 #if os(iOS)
                 NavigationStack {
-                    KVMView(device: device)
+                    KVMView(device: device).id(device.id)
                 }
                 #else
-                KVMView(device: device)
+                KVMView(device: device).id(device.id)
                 #endif
             } else {
                 ContentUnavailableView(
