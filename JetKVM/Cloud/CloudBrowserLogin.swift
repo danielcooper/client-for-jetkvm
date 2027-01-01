@@ -11,10 +11,11 @@ final class CloudBrowserLogin {
     func login() async throws -> CloudSession {
         guard process == nil else { throw LoginError.alreadyRunning }
         let preferences = UserDefaults.standard
-        let node = preferences.string(forKey: "cloudBrowserNodePath") ?? "/opt/homebrew/bin/node"
+        let bundledNode = Bundle.main.url(forResource: "node", withExtension: nil, subdirectory: "BrowserHelper/runtime")
+        let node = bundledNode?.path ?? preferences.string(forKey: "cloudBrowserNodePath") ?? "/opt/homebrew/bin/node"
         let helperDirectory = preferences.string(forKey: "cloudBrowserHelperDirectory")
         let bundled = Bundle.main.url(forResource: "login", withExtension: "mjs", subdirectory: "BrowserHelper")
-        let script = helperDirectory.map { URL(fileURLWithPath: $0).appendingPathComponent("login.mjs") } ?? bundled
+        let script = bundled ?? helperDirectory.map { URL(fileURLWithPath: $0).appendingPathComponent("login.mjs") }
         guard let script, FileManager.default.fileExists(atPath: script.path),
               FileManager.default.isExecutableFile(atPath: node) else { throw LoginError.helperMissing }
 
