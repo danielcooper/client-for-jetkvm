@@ -51,3 +51,31 @@ final class RetryPolicyTests: XCTestCase {
         XCTAssertEqual(policy.nextDelay(), 2)
     }
 }
+
+
+final class ScrollAccumulatorTests: XCTestCase {
+    func testSmallDeltasAccumulate() {
+        var scroll = ScrollAccumulator()
+        XCTAssertEqual(scroll.consume(0.25), 0)
+        XCTAssertEqual(scroll.consume(0.25), 0)
+        XCTAssertEqual(scroll.consume(0.25), 0)
+        XCTAssertEqual(scroll.consume(0.25), 1)
+    }
+    func testReversalAndReset() {
+        var scroll = ScrollAccumulator()
+        _ = scroll.consume(0.75)
+        XCTAssertEqual(scroll.consume(-0.5), 0)
+        XCTAssertEqual(scroll.consume(-0.5), -1)
+        _ = scroll.consume(0.75)
+        scroll.reset()
+        XCTAssertEqual(scroll.consume(0.25), 0)
+    }
+    func testBurstAndInvalidInput() {
+        var scroll = ScrollAccumulator()
+        XCTAssertEqual(scroll.consume(1000), 4)
+        XCTAssertEqual(scroll.consume(0), 0)
+        XCTAssertEqual(scroll.consume(-1000), -4)
+        XCTAssertEqual(scroll.consume(.infinity), 0)
+        XCTAssertEqual(scroll.consume(.nan), 0)
+    }
+}
