@@ -3,6 +3,7 @@
 set -eu
 ROOT="${0:A:h:h}"
 APP="$ROOT/build/Build/Products/Release/OrbitKVM.app"
+VERSION="${VERSION:-1.1.0}"
 IDENTITY="${SIGN_IDENTITY:?Set SIGN_IDENTITY to a local code-signing identity}"
 HELPER="$APP/Contents/Resources/BrowserHelper"
 mkdir -p "$HELPER/runtime" "$ROOT/dist"
@@ -23,4 +24,4 @@ codesign --verify --deep --strict --verbose=2 "$APP"
 STAGING="$(mktemp -d "$ROOT/dist/installer.XXXXXX")"
 ditto "$APP" "$STAGING/OrbitKVM.app"
 ln -s /Applications "$STAGING/Applications"
-hdiutil create -volname 'OrbitKVM 1.1.0' -srcfolder "$STAGING" -ov -format UDZO "$ROOT/dist/OrbitKVM-1.1.0-macOS-arm64.dmg"
+hdiutil create -volname "OrbitKVM $VERSION" -srcfolder "$STAGING" -ov -format UDZO "$ROOT/dist/OrbitKVM-$VERSION-macOS-arm64.dmg"
