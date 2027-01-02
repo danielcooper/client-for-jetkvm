@@ -21,10 +21,20 @@ final class MouseManager {
     private(set) var contentRect: CGRect = .zero
 
     private var currentButtons: UInt8 = 0
+    private var scrollYAccumulator = ScrollAccumulator()
+    private var scrollXAccumulator = ScrollAccumulator()
+    private var lastPreciseScroll: TimeInterval = 0
     private let maxAbsoluteValue: Int32 = 32767
 
     func attach(to hidService: HIDService) {
         self.hidService = hidService
+    }
+
+    func detach() {
+        resetScroll()
+        currentButtons = 0
+        hidService?.sendRelativeMouseReport(dx: 0, dy: 0, buttons: 0)
+        hidService = nil
     }
 
     /// Called when RTCVideoView reports a new video frame size.
@@ -87,10 +97,28 @@ final class MouseManager {
 
     // MARK: - Scroll
 
-    func scroll(deltaY: CGFloat, deltaX: CGFloat = 0) {
-        // Normalize scroll delta — macOS trackpad gives floating point values
-        let scrollY = Int8(clamping: Int(deltaY.rounded()))
-        let scrollX = Int8(clamping: Int(deltaX.rounded()))
+    func resetScroll() {
+        scrollYAccumulator.reset()
+        scrollXAccumulator.reset()
+        lastPreciseScroll = 0
+    }
+
+    func scroll(deltaY: CGFloat, deltaX: CGFloat = 0, precise: Bool = false, newGesture: Bool = false) {
+        guard hidService != nil else { resetScroll(); return }
+        let scrollY: Int8
+        let scrollX: Int8
+        if precise {
+            let now = ProcessInfo.processInfo.systemUptime
+            if newGesture || now - lastPreciseScroll > 0.3 { resetScroll() }
+            lastPreciseScroll = now
+            scrollY = scrollYAccumulator.consume(Double(deltaY))
+            scrollX = scrollXAccumulator.consume(Double(deltaX))
+        } else {
+            resetScroll()
+            guard deltaY.isFinite, deltaX.isFinite else { return }
+            scrollY = Int8(max(-127, min(127, deltaY.rounded())))
+            scrollX = Int8(max(-127, min(127, deltaX.rounded())))
+        }
         guard scrollY != 0 || scrollX != 0 else { return }
         hidService?.sendWheelReport(wheelY: scrollY, wheelX: scrollX)
     }

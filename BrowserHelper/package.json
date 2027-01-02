@@ -1,0 +1,15 @@
+{
+  "name": "orbitkvm-cloud-browser-helper",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "cloakbrowser": "0.7.3",
+    "playwright-core": "1.65.0"
+  },
+  "scripts": {
+    "test": "node --test login-core.test.mjs"
+  },
+  "overrides": {
+    "tar": "8.2.4"
+  }
+}

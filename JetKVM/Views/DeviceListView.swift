@@ -17,50 +17,7 @@ struct DeviceListView: View {
     #endif
 
     var body: some View {
-        List(selection: Binding(
-            get: { appState.selectedDevice },
-            set: { appState.selectedDevice = $0 }
-        )) {
-            Section {
-                ForEach(discovery.discoveredDevices) { device in
-                    DeviceRow(device: device,
-                              onEdit: { startEditing(device) },
-                              onShortcuts: { showShortcutEditor = device },
-                              onDelete: { discovery.removeDevice(device) })
-                        .tag(device)
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                discovery.removeDevice(device)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                        }
-                        .swipeActions(edge: .leading) {
-                            Button {
-                                showShortcutEditor = device
-                            } label: {
-                                Label("Shortcuts", systemImage: "command")
-                            }
-                            .tint(.purple)
-                            Button {
-                                startEditing(device)
-                            } label: {
-                                Label("Edit", systemImage: "pencil")
-                            }
-                            .tint(.blue)
-                        }
-                }
-            } header: {
-                Text("Devices")
-            } footer: {
-                #if os(iOS)
-                if showSwipeHint && !discovery.discoveredDevices.isEmpty {
-                    SwipeHintView()
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-                #endif
-            }
-        }
+        lifecycleList
         .navigationTitle("OrbitKVM")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -106,6 +63,10 @@ struct DeviceListView: View {
                 showShortcutEditor = nil
             }
         }
+    }
+
+    private var lifecycleList: some View {
+        deviceList
         .onChange(of: showManualEntry) { _, open in
             appState.keyboardCaptureEnabled = !open
         }
@@ -121,7 +82,20 @@ struct DeviceListView: View {
         .onChange(of: showShortcutEditor) { _, device in
             appState.keyboardCaptureEnabled = (device == nil)
         }
-        .onAppear {
+        .onChange(of: appState.cloudAccount.isLoggingIn) { _, loggingIn in
+            appState.keyboardCaptureEnabled = !loggingIn
+        }
+        .onChange(of: appState.cloudAccount.hasSession) { _, available in
+            if !available && appState.selectedDevice?.cloudDeviceID != nil { appState.selectedDevice = nil }
+        }
+        .onAppear(perform: startDiscovery)
+        .onDisappear {
+            discovery.stopBrowsing()
+        }
+    }
+
+    private func startDiscovery() {
+            appState.cloudAccount.restore()
             discovery.startBrowsing()
             #if os(iOS)
             if !hasSeenSwipeHint {
@@ -138,10 +112,98 @@ struct DeviceListView: View {
                 }
             }
             #endif
+    }
+
+    private var deviceList: some View {
+        List(selection: Binding(
+            get: { appState.selectedDevice },
+            set: { appState.selectedDevice = $0 }
+        )) {
+            cloudSection
+            Section {
+                ForEach(discovery.discoveredDevices) { device in
+                    DeviceRow(device: device,
+                              onEdit: { startEditing(device) },
+                              onShortcuts: { showShortcutEditor = device },
+                              onDelete: { discovery.removeDevice(device) })
+                        .tag(device)
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                discovery.removeDevice(device)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
+                        .swipeActions(edge: .leading) {
+                            Button {
+                                showShortcutEditor = device
+                            } label: {
+                                Label("Shortcuts", systemImage: "command")
+                            }
+                            .tint(.purple)
+                            Button {
+                                startEditing(device)
+                            } label: {
+                                Label("Edit", systemImage: "pencil")
+                            }
+                            .tint(.blue)
+                        }
+                }
+            } header: {
+                Text("Devices")
+            } footer: {
+                #if os(iOS)
+                if showSwipeHint && !discovery.discoveredDevices.isEmpty {
+                    SwipeHintView()
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                #endif
+            }
         }
-        .onDisappear {
-            discovery.stopBrowsing()
-        }
+    }
+
+    private var cloudSection: some View {
+            Section("JetKVM Cloud") {
+                if let email = appState.cloudAccount.email {
+                    Text(email).font(.caption).foregroundStyle(.secondary)
+                }
+                if appState.cloudAccount.isLoggingIn {
+                    ProgressView("Complete login in the browser…")
+                    Button("Cancel Login") { appState.cloudAccount.cancelLogin() }
+                } else {
+                    Button(appState.cloudAccount.hasSession ? "Sign In Again…" : "Sign In to JetKVM Cloud…") {
+                        appState.cloudAccount.login()
+                    }
+                    .disabled(appState.cloudAccount.isBusy)
+                }
+                if appState.cloudAccount.hasSession {
+                    Button("Refresh Cloud Devices") { appState.cloudAccount.refresh() }
+                        .disabled(appState.cloudAccount.isBusy)
+                    Button("Forget Cloud Session", role: .destructive) {
+                        if appState.selectedDevice?.cloudDeviceID != nil { appState.selectedDevice = nil }
+                        appState.cloudAccount.forgetSession()
+                    }
+                }
+                ForEach(appState.cloudAccount.devices) { cloud in
+                    let device = cloudDevice(cloud)
+                    Label(cloud.name?.isEmpty == false ? cloud.name! : "JetKVM",
+                          systemImage: cloud.online == true ? "cloud.fill" : "cloud")
+                        .foregroundStyle(cloud.online == true ? Color.primary : Color.secondary)
+                        .tag(device)
+                        .disabled(cloud.online != true)
+                }
+                if let error = appState.cloudAccount.errorMessage {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+    }
+
+    private func cloudDevice(_ cloud: CloudDevice) -> KVMDevice {
+        var device = KVMDevice(id: "cloud:" + cloud.id, name: cloud.name ?? "JetKVM", host: "api.jetkvm.com", port: 443)
+        device.cloudDeviceID = cloud.id
+        return device
     }
 
     private func startEditing(_ device: KVMDevice) {

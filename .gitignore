@@ -16,3 +16,11 @@ build/
 
 # Generated Xcode project (regenerate with `xcodegen generate`)
 JetKVM.xcodeproj/
+
+# Browser helper dependencies and private runtime artifacts
+node_modules/
+*.mitm
+*.har
+build-macos.log
+build-release.log
+dist/

@@ -16,6 +16,7 @@ actor SignalingClient {
     private var session: URLSession?
     private var keepAliveTask: Task<Void, Never>?
     private var receiveTask: Task<Void, Never>?
+    private var generation = UUID()
 
     // Callbacks instead of delegate for Swift 6 actor isolation
     var onDeviceMetadata: (@Sendable (String) -> Void)?
@@ -39,9 +40,19 @@ actor SignalingClient {
     }
 
     func connect(to device: KVMDevice, cookieHeader: String?) async throws {
-        let url = device.webSocketURL
-        let config = URLSessionConfiguration.default
-        config.httpCookieStorage = HTTPCookieStorage.shared
+        try await connect(url: device.webSocketURL, cookieHeader: cookieHeader)
+    }
+
+    func connectCloud(deviceID: String, session: CloudSession) async throws {
+        try await connect(url: CloudEndpoint.signaling(deviceID: deviceID), cookieHeader: session.cookieHeader)
+    }
+
+    private func connect(url: URL, cookieHeader: String?) async throws {
+        disconnect()
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.timeoutIntervalForRequest = 20
         let session = URLSession(configuration: config)
         self.session = session
 
@@ -55,17 +66,19 @@ actor SignalingClient {
         ws.resume()
 
         isConnected = true
-        logger.info("WebSocket connected to \(url)")
+        logger.info("Signaling connection started")
 
         startReceiving()
         startKeepAlive()
     }
 
     func disconnect() {
+        generation = UUID()
         keepAliveTask?.cancel()
         receiveTask?.cancel()
         webSocket?.cancel(with: .normalClosure, reason: nil)
         webSocket = nil
+        session?.invalidateAndCancel()
         session = nil
         isConnected = false
         deviceVersion = nil
@@ -97,19 +110,23 @@ actor SignalingClient {
     private func sendJSON(_ dict: [String: Any]) async throws {
         let data = try JSONSerialization.data(withJSONObject: dict)
         let string = String(data: data, encoding: .utf8)!
-        try await webSocket?.send(.string(string))
+        guard let webSocket else { throw CloudError.invalidResponse }
+        try await webSocket.send(.string(string))
     }
 
     private func startReceiving() {
+        let current = generation
         receiveTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
                 do {
                     guard let ws = await self.webSocket else { break }
                     let message = try await ws.receive()
+                    guard await self.generation == current else { break }
                     await self.handleMessage(message)
                 } catch {
-                    await self.logger.error("WebSocket receive error: \(error)")
+                    guard await self.generation == current else { break }
+                    await self.logger.error("Signaling receive failed")
                     await self.handleDisconnect()
                     break
                 }
@@ -159,7 +176,7 @@ actor SignalingClient {
             if let candidateData = json["data"] as? [String: Any] {
                 let candidate = candidateData["candidate"] as? String ?? ""
                 let sdpMid = candidateData["sdpMid"] as? String
-                let sdpMLineIndex = candidateData["sdpMLineIndex"] as? Int32 ?? 0
+                let sdpMLineIndex = (candidateData["sdpMLineIndex"] as? NSNumber)?.int32Value ?? 0
                 await self.onICECandidate?(candidate, sdpMid, sdpMLineIndex)
             }
 
@@ -185,6 +202,7 @@ actor SignalingClient {
 
     private func handleDisconnect() {
         isConnected = false
+        keepAliveTask?.cancel()
         onDisconnect?()
     }
 }

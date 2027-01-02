@@ -24,7 +24,9 @@ struct JetKVMApp: App {
 }
 
 @Observable
+@MainActor
 final class AppState {
+    var cloudAccount = CloudAccount()
     var selectedDevice: KVMDevice?
     var isConnected = false
     /// Set to false when dialogs/sheets are open to pause KVM keyboard capture.

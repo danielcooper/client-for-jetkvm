@@ -144,15 +144,17 @@ class KVMInputNSView: NSView {
         let dx: CGFloat
         if event.hasPreciseScrollingDeltas {
             // Trackpad — scale down the deltas
-            dy = -event.scrollingDeltaY / 10.0
-            dx = event.scrollingDeltaX / 10.0
+            dy = -event.scrollingDeltaY / 24.0
+            dx = event.scrollingDeltaX / 24.0
         } else {
             // Mouse wheel — use as-is
             dy = -event.scrollingDeltaY
             dx = event.scrollingDeltaX
         }
+        let precise = event.hasPreciseScrollingDeltas
+        let newGesture = event.phase.contains(.began)
         Task { @MainActor in
-            mouseManager?.scroll(deltaY: dy, deltaX: dx)
+            mouseManager?.scroll(deltaY: dy, deltaX: dx, precise: precise, newGesture: newGesture)
         }
     }
 
